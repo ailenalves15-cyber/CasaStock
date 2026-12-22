@@ -1,0 +1,1462 @@
+import { initializeApp } from "https://www.gstatic.com/firebasejs/11.10.0/firebase-app.js";
+import {
+  getAuth,
+  signInWithEmailAndPassword,
+  signOut,
+  onAuthStateChanged
+} from "https://www.gstatic.com/firebasejs/11.10.0/firebase-auth.js";
+import {
+  getFirestore,
+  collection,
+  doc,
+  getDocs,
+  setDoc,
+  deleteDoc,
+  onSnapshot
+} from "https://www.gstatic.com/firebasejs/11.10.0/firebase-firestore.js";
+
+/* CONFIGURACIÓN FIREBASE */
+
+const firebaseConfig = {
+  apiKey: "AIzaSyBhSKeja_c0F51t1u9YohHwsEnvZpyO7WE",
+  authDomain: "caladium-joyeria.firebaseapp.com",
+  projectId: "caladium-joyeria",
+  storageBucket: "caladium-joyeria.firebasestorage.app",
+  messagingSenderId: "248961385280",
+  appId: "1:248961385280:web:1fbdc83c52f209fc6430a5"
+};
+
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+
+const ADMIN_UID = "ULkrc4fyDSbATCPrOnfWW8kvM1n2";
+const WHATSAPP_NUMBER = "5492284320153";
+const CHECKOUT_WORKER_URL = "https://caladiu-pagos.ailenalves15.workers.dev";
+const TRANSFER_ALIAS = "caladium.joyeria";
+
+/* CONFIGURACIÓN CLOUDINARY */
+
+const CLOUDINARY_CLOUD_NAME = "zcg0cygj";
+const CLOUDINARY_UPLOAD_PRESET = "caladium_upload";
+
+const CLOUDINARY_URL =
+  `https://api.cloudinary.com/v1_1/${CLOUDINARY_CLOUD_NAME}/image/upload`;
+
+/* DATOS INICIALES */
+
+const images = {
+  Collares: "assets/referencia.png",
+  Aros: "assets/referencia.png",
+  Pulseras: "assets/referencia.png",
+  Anillos: "assets/referencia.png"
+};
+
+const defaultProducts = [
+  {
+    id: "1",
+    name: "Collar Flor",
+    category: "Collares",
+    price: 18500,
+    description: "Flor natural preservada en resina.",
+    image: images.Collares,
+    available: true
+  },
+  {
+    id: "2",
+    name: "Aros Botánicos",
+    category: "Aros",
+    price: 14500,
+    description: "Pequeños detalles de naturaleza.",
+    image: images.Aros,
+    available: true
+  },
+  {
+    id: "3",
+    name: "Pulsera Silvestre",
+    category: "Pulseras",
+    price: 16900,
+    description: "Flores naturales y detalles dorados.",
+    image: images.Pulseras,
+    available: true
+  },
+  {
+    id: "4",
+    name: "Anillo Botánico",
+    category: "Anillos",
+    price: 12500,
+    description: "Una pequeña pieza de naturaleza.",
+    image: images.Anillos,
+    available: true
+  }
+];
+
+/* VARIABLES */
+
+function loadData(key, fallback) {
+  try {
+    return JSON.parse(localStorage.getItem(key)) ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+let products = [];
+let flowers = [];
+let cart = loadData("caladium_cart", []);
+
+cart = [
+  ...new Map(
+    (Array.isArray(cart) ? cart : []).map(item => [
+      String(item.id),
+      { id: String(item.id), quantity: 1 }
+    ])
+  ).values()
+];
+
+let activeFilter = "Todos";
+let currentUser = null;
+let detailProductId = null;
+let detailProductImages = [];
+let detailProductImageIndex = 0;
+
+const $ = id => document.getElementById(id);
+
+function money(value) {
+  return new Intl.NumberFormat("es-AR", {
+    style: "currency",
+    currency: "ARS",
+    maximumFractionDigits: 0
+  }).format(Number(value) || 0);
+}
+
+function safe(value) {
+  return String(value ?? "").replace(/[&<>"']/g, char => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;"
+  }[char]));
+}
+
+function notify(message) {
+  const toast = $("toast");
+  if (!toast) return;
+
+  toast.textContent = message;
+  toast.classList.add("show");
+
+  setTimeout(() => {
+    toast.classList.remove("show");
+  }, 2500);
+}
+
+// Alias de compatibilidad: el checkout y la administración usan estos nombres.
+function showToast(message) { notify(message); }
+function formatPrice(value) { return money(value); }
+function escapeHTML(value) { return safe(value); }
+
+function saveCart() {
+  localStorage.setItem("caladium_cart", JSON.stringify(cart));
+}
+
+/* OBTENER TODAS LAS FOTOS DE UN PRODUCTO */
+
+function isFallbackProductImage(url) {
+  if (typeof url !== "string" || !url.trim()) return false;
+
+  const normalized = url.trim().replace(/\\/g, "/").toLowerCase();
+
+  return (
+    normalized === "assets/referencia.png" ||
+    normalized.endsWith("/assets/referencia.png") ||
+    normalized === "./assets/referencia.png"
+  );
+}
+
+function getProductImages(product) {
+  if (!product) return [];
+
+  const savedGallery = Array.isArray(product.images)
+    ? product.images
+    : [];
+
+  // Primero mostramos las fotos propias (por ejemplo, las subidas a Cloudinary).
+  const realImages = [
+    ...savedGallery,
+    product.image
+  ].filter(url =>
+    typeof url === "string" &&
+    url.trim() &&
+    !isFallbackProductImage(url)
+  );
+
+  const uniqueRealImages = [...new Set(realImages)];
+
+  // La imagen local queda únicamente como respaldo si no hay fotos propias.
+  if (uniqueRealImages.length) return uniqueRealImages;
+
+  const fallback = [
+    product.image,
+    ...savedGallery
+  ].find(url =>
+    typeof url === "string" &&
+    url.trim() &&
+    isFallbackProductImage(url)
+  );
+
+  return fallback ? [fallback] : [];
+}
+
+/* FIRESTORE: CATÁLOGO COMPARTIDO */
+
+function startCatalogListeners() {
+  onSnapshot(collection(db, "products"), snapshot => {
+    products = snapshot.docs.map(item => ({
+      id: item.id,
+      ...item.data()
+    }));
+
+    renderProducts();
+    renderCart();
+
+    if (currentUser?.uid === ADMIN_UID) {
+      renderAdminProducts();
+    }
+
+    // Actualizar la ficha si el producto cambia en Firestore.
+    if (detailProductId) {
+      const updatedProduct = products.find(
+        product => product.id === detailProductId
+      );
+
+      if (updatedProduct) {
+        updateProductDetail(updatedProduct);
+      } else {
+        closeProductDetail();
+      }
+    }
+
+  }, error => {
+    console.error("Error leyendo productos:", error);
+    notify("No se pudieron cargar las joyas.");
+  });
+
+  onSnapshot(collection(db, "flowers"), snapshot => {
+    flowers = snapshot.docs.map(item => ({
+      id: item.id,
+      ...item.data()
+    }));
+
+    renderFlowers();
+
+    if (currentUser?.uid === ADMIN_UID) {
+      renderAdminFlowers();
+    }
+
+  }, error => {
+    console.error("Error leyendo flores:", error);
+    notify("No se pudieron cargar las flores.");
+  });
+}
+
+/* MIGRAR DATOS ANTERIORES UNA SOLA VEZ SI FIRESTORE ESTÁ VACÍO */
+
+async function migrateLocalCatalogIfNeeded() {
+  try {
+    const productSnapshot = await getDocs(collection(db, "products"));
+
+    if (productSnapshot.empty) {
+      const oldProducts = loadData("caladium_products", null);
+
+      const productsToSave = oldProducts?.length
+        ? oldProducts
+        : defaultProducts;
+
+      for (const product of productsToSave) {
+        const { id, ...data } = product;
+
+        await setDoc(
+          doc(db, "products", String(id)),
+          data
+        );
+      }
+    }
+
+    const flowerSnapshot = await getDocs(collection(db, "flowers"));
+
+    if (flowerSnapshot.empty) {
+      const oldFlowers = loadData("caladium_flowers", []);
+
+      for (const flower of oldFlowers) {
+        const { id, ...data } = flower;
+
+        await setDoc(
+          doc(db, "flowers", String(id)),
+          data
+        );
+      }
+    }
+
+  } catch (error) {
+    console.error("Error migrando catálogo:", error);
+    notify("No se pudieron importar los datos anteriores.");
+  }
+}
+
+/* SUBIR FOTOGRAFÍAS A CLOUDINARY */
+
+async function uploadImage(file) {
+  if (!file) return "";
+
+  const allowedTypes = [
+    "image/jpeg",
+    "image/png",
+    "image/webp"
+  ];
+
+  if (!allowedTypes.includes(file.type)) {
+    throw new Error("Elegí una imagen JPG, PNG o WEBP.");
+  }
+
+  if (file.size > 8 * 1024 * 1024) {
+    throw new Error("Cada imagen no puede superar los 8 MB.");
+  }
+
+  const formData = new FormData();
+
+  formData.append("file", file);
+  formData.append("upload_preset", CLOUDINARY_UPLOAD_PRESET);
+  formData.append("folder", "caladium");
+
+  const response = await fetch(CLOUDINARY_URL, {
+    method: "POST",
+    body: formData
+  });
+
+  const result = await response.json();
+
+  if (!response.ok || !result.secure_url) {
+    console.error("Error Cloudinary:", result);
+
+    throw new Error(
+      result.error?.message || "No se pudo subir la fotografía."
+    );
+  }
+
+  return result.secure_url;
+}
+
+function selectedFile(inputId) {
+  return $(inputId).files?.[0] || null;
+}
+
+/* FLORES DISPONIBLES */
+
+function renderFlowers() {
+  const grid = $("flowerGrid");
+
+  if (!grid) return;
+
+  const availableFlowers = flowers.filter(flower => flower.available);
+  const unavailableFlowers = flowers.filter(flower => !flower.available);
+
+  const orderedFlowers = [
+    ...availableFlowers,
+    ...unavailableFlowers
+  ];
+
+  grid.innerHTML = orderedFlowers.map(flower => `
+    <article class="flower-card">
+
+      <div class="flower-image">
+        ${
+          flower.image
+            ? `<img src="${safe(flower.image)}" alt="${safe(flower.name)}" loading="lazy">`
+            : `<div class="flower-image-placeholder">✿</div>`
+        }
+      </div>
+
+      <div class="flower-info">
+
+        <h3>${safe(flower.name)}</h3>
+
+        <p class="flower-size">
+          Tamaño aproximado: ${safe(flower.size)}
+        </p>
+
+        ${
+          flower.description
+            ? `<p class="flower-description">${safe(flower.description)}</p>`
+            : ""
+        }
+
+        <span class="flower-status ${flower.available ? "available" : "unavailable"}">
+          ${flower.available ? "Disponible" : "No disponible"}
+        </span>
+
+        ${
+          flower.available
+            ? `<button class="flower-choice-button" type="button"
+                data-choose-flower="${safe(flower.id)}">
+                Elegir para mi creación
+              </button>`
+            : ""
+        }
+
+      </div>
+    </article>
+  `).join("");
+}
+
+$("flowerGrid").addEventListener("click", event => {
+  const button = event.target.closest("[data-choose-flower]");
+  if (!button) return;
+
+  const flower = flowers.find(
+    item => item.id === button.dataset.chooseFlower
+  );
+
+  if (!flower || !flower.available) return;
+
+  const message =
+    `¡Hola, Caladium! 🌸 Me interesa utilizar la flor "${flower.name}"` +
+    ` (tamaño aproximado: ${flower.size}) para una creación personalizada.` +
+    ` ¿Podemos conversar sobre las opciones?`;
+
+  sendWhatsApp(message);
+});
+
+/* PRODUCTOS */
+
+
+function getProductCollection(product) {
+  const description = String(product.description || "").trim();
+
+  // Si la descripción empieza con el nombre de una colección
+  // en mayúsculas, lo extraemos para mostrarlo en el catálogo.
+  const match = description.match(
+    /^(COLECCI[ÓO]N\s+[A-ZÁÉÍÓÚÜÑ]+(?:\s+[A-ZÁÉÍÓÚÜÑ]+)*)/
+  );
+
+  return match ? match[1] : "";
+}
+
+function renderProducts() {
+  const visible = products.filter(product =>
+    activeFilter === "Todos" ||
+    product.category === activeFilter
+  );
+
+  $("productGrid").innerHTML = visible.length
+    ? visible.map(product => {
+        const productImages = getProductImages(product);
+        const firstImage = productImages[0];
+        const collection = getProductCollection(product);
+
+        return `
+          <article class="product-card">
+
+            <button class="product-image product-view-button"
+              type="button"
+              data-view-product="${safe(product.id)}"
+              aria-label="Ver detalles de ${safe(product.name)}">
+
+              ${
+                firstImage
+                  ? `<img src="${safe(firstImage)}" alt="${safe(product.name)}" loading="lazy">`
+                  : `<span class="flower-image-placeholder">✿</span>`
+              }
+
+              <span class="product-view-label">Ver producto</span>
+
+            </button>
+
+            <div class="product-info">
+
+              <h3>${safe(product.name)}</h3>
+
+              ${
+                collection
+                  ? `<p class="product-collection">${safe(collection)}</p>`
+                  : ""
+              }
+
+              <div class="product-bottom">
+                <span class="price">${money(product.price)}</span>
+              </div>
+
+            </div>
+          </article>
+        `;
+      }).join("")
+    : `<p class="empty-state">Próximamente nuevas piezas de esta colección.</p>`;
+
+  $("productsTitle").textContent =
+    activeFilter === "Todos"
+      ? "Piezas disponibles"
+      : activeFilter;
+}
+
+
+/* FILTROS */
+
+function filterProducts(category) {
+  activeFilter = category;
+
+  document.querySelectorAll("[data-filter]").forEach(button => {
+    button.classList.toggle(
+      "selected",
+      button.dataset.filter === category
+    );
+  });
+
+  renderProducts();
+
+  $("productos").scrollIntoView({
+    behavior: "smooth"
+  });
+}
+
+document.querySelectorAll("[data-filter]").forEach(button => {
+  button.addEventListener("click", () => {
+    filterProducts(button.dataset.filter);
+  });
+});
+
+/* VISTA DE DETALLE: GALERÍA DE FOTOGRAFÍAS */
+
+function renderDetailGallery() {
+  const mainImage = $("detailProductImage");
+  const thumbnails = $("detailProductThumbnails");
+  const previous = $("detailGalleryPrev");
+  const next = $("detailGalleryNext");
+  const counter = $("detailGalleryCounter");
+
+  if (!mainImage || !thumbnails) return;
+
+  const total = detailProductImages.length;
+  if (total && detailProductImageIndex >= total) detailProductImageIndex = 0;
+  const currentImage = detailProductImages[detailProductImageIndex];
+
+  mainImage.innerHTML = currentImage
+    ? `<img src="${safe(currentImage)}" alt="Fotografía ${detailProductImageIndex + 1} del producto" draggable="false">`
+    : `<div class="product-detail-placeholder">✿</div>`;
+
+  const hasMany = total > 1;
+  if (previous) previous.hidden = !hasMany;
+  if (next) next.hidden = !hasMany;
+  if (counter) {
+    counter.hidden = !hasMany;
+    counter.textContent = hasMany ? `${detailProductImageIndex + 1} / ${total}` : "";
+  }
+
+  thumbnails.innerHTML = hasMany ? detailProductImages.map((image, index) => `
+    <button
+      type="button"
+      class="detail-thumbnail ${index === detailProductImageIndex ? "active" : ""}"
+      data-detail-image="${index}"
+      aria-label="Ver fotografía ${index + 1}"
+      aria-pressed="${index === detailProductImageIndex}"
+    >
+      <img src="${safe(image)}" alt="Miniatura ${index + 1}" loading="lazy">
+    </button>
+  `).join("") : "";
+}
+
+function changeDetailImage(direction) {
+  const total = detailProductImages.length;
+  if (total <= 1) return;
+  detailProductImageIndex = (detailProductImageIndex + direction + total) % total;
+  renderDetailGallery();
+}
+
+function updateProductDetail(product) {
+  detailProductImages = getProductImages(product);
+
+  if (detailProductImageIndex >= detailProductImages.length) {
+    detailProductImageIndex = 0;
+  }
+
+  $("detailProductCategory").textContent =
+    product.category || "CALADIUM";
+
+  $("detailProductName").textContent =
+    product.name || "Pieza botánica";
+
+  $("detailProductPrice").textContent =
+    money(product.price);
+
+  $("detailProductDescription").textContent =
+    product.description || "Una pieza especial de CALADIUM.";
+
+  $("detailProductStatus").textContent =
+    product.available ? "Disponible" : "No disponible";
+
+  $("detailProductStatus").classList.toggle(
+    "unavailable",
+    !product.available
+  );
+
+  $("detailProductActions").hidden = !product.available;
+
+  renderDetailGallery();
+}
+
+function openProductDetail(id) {
+  const product = products.find(item => item.id === id);
+  if (!product) return;
+
+  detailProductId = id;
+  detailProductImageIndex = 0;
+
+  updateProductDetail(product);
+
+  const modal = $("productDetailModal");
+
+  modal.classList.add("show");
+  modal.setAttribute("aria-hidden", "false");
+
+  document.body.classList.add("detail-modal-open");
+}
+
+function closeProductDetail() {
+  const modal = $("productDetailModal");
+
+  modal.classList.remove("show");
+  modal.setAttribute("aria-hidden", "true");
+
+  document.body.classList.remove("detail-modal-open");
+
+  detailProductId = null;
+  detailProductImages = [];
+  detailProductImageIndex = 0;
+}
+
+$("productGrid").addEventListener("click", event => {
+  const viewButton = event.target.closest("[data-view-product]");
+
+  if (viewButton) {
+    openProductDetail(viewButton.dataset.viewProduct);
+  }
+});
+
+$("detailProductThumbnails").addEventListener("click", event => {
+  const button = event.target.closest("[data-detail-image]");
+  if (!button) return;
+
+  const index = Number(button.dataset.detailImage);
+
+  if (
+    !Number.isInteger(index) ||
+    index < 0 ||
+    index >= detailProductImages.length
+  ) {
+    return;
+  }
+
+  detailProductImageIndex = index;
+
+  renderDetailGallery();
+});
+
+$("detailGalleryPrev").addEventListener("click", () => changeDetailImage(-1));
+$("detailGalleryNext").addEventListener("click", () => changeDetailImage(1));
+
+// Deslizamiento táctil para recorrer las fotos desde el celular.
+const detailGalleryImage = $("detailProductImage");
+let detailTouchStartX = 0;
+let detailTouchStartY = 0;
+detailGalleryImage.addEventListener("touchstart", event => {
+  if (!event.touches || event.touches.length !== 1) return;
+  detailTouchStartX = event.touches[0].clientX;
+  detailTouchStartY = event.touches[0].clientY;
+}, { passive: true });
+detailGalleryImage.addEventListener("touchend", event => {
+  if (!event.changedTouches || !event.changedTouches.length) return;
+  const deltaX = event.changedTouches[0].clientX - detailTouchStartX;
+  const deltaY = event.changedTouches[0].clientY - detailTouchStartY;
+  if (Math.abs(deltaX) > 45 && Math.abs(deltaX) > Math.abs(deltaY) * 1.2) {
+    changeDetailImage(deltaX < 0 ? 1 : -1);
+  }
+}, { passive: true });
+
+$("closeProductDetail").addEventListener("click", closeProductDetail);
+
+$("productDetailModal").addEventListener("click", event => {
+  if (event.target === $("productDetailModal")) {
+    closeProductDetail();
+  }
+});
+
+document.addEventListener("keydown", event => {
+  if (!$("productDetailModal").classList.contains("show")) return;
+  if (event.key === "ArrowLeft") changeDetailImage(-1);
+  if (event.key === "ArrowRight") changeDetailImage(1);
+  if (event.key === "Escape") closeProductDetail();
+});
+
+$("detailAddToCart").addEventListener("click", () => {
+  if (!detailProductId) return;
+
+  addToCart(detailProductId);
+  closeProductDetail();
+});
+
+document.addEventListener("keydown", event => {
+  if (
+    event.key === "Escape" &&
+    $("productDetailModal").classList.contains("show")
+  ) {
+    closeProductDetail();
+  }
+});
+
+/* CARRITO */
+
+function addToCart(id) {
+  const product = products.find(item => item.id === id);
+
+  if (!product || !product.available) return;
+
+  const existing = cart.find(item => item.id === id);
+
+  if (existing) {
+    notify("Esta pieza es única y ya está en tu carrito.");
+    return;
+  }
+
+  cart.push({ id, quantity: 1 });
+
+  renderCart();
+  notify("Pieza agregada al carrito ♡");
+}
+
+function renderCart() {
+  cart = cart
+    .filter(item => products.some(product => product.id === item.id))
+    .map(item => ({ id: item.id, quantity: 1 }));
+
+  $("cartCount").textContent = cart.length;
+
+  $("cartItems").innerHTML = cart.length
+    ? cart.map(item => {
+        const product = products.find(p => p.id === item.id);
+
+        return `
+          <div class="cart-row">
+
+            ${
+              getProductImages(product)[0]
+                ? `<img src="${safe(getProductImages(product)[0])}" alt="${safe(product.name)}">`
+                : ""
+            }
+
+            <div>
+              <h4>${safe(product.name)}</h4>
+              <small>1 pieza · ${money(product.price)}</small>
+            </div>
+
+            <div>
+              <strong>${money(product.price)}</strong>
+              <button class="remove-item"
+                data-remove="${safe(product.id)}"
+                type="button">
+                Quitar
+              </button>
+            </div>
+
+          </div>
+        `;
+      }).join("")
+    : `<p class="empty-state">Tu carrito está vacío ♡</p>`;
+
+  const total = cart.reduce((sum, item) => {
+    const product = products.find(p => p.id === item.id);
+    return sum + (Number(product?.price) || 0);
+  }, 0);
+
+  $("cartTotal").textContent = money(total);
+
+  saveCart();
+}
+
+$("productGrid").addEventListener("click", event => {
+  const button = event.target.closest("[data-add]");
+
+  if (button) {
+    addToCart(button.dataset.add);
+  }
+});
+
+$("cartItems").addEventListener("click", event => {
+  const remove = event.target.closest("[data-remove]");
+
+  if (!remove) return;
+
+  cart = cart.filter(item => item.id !== remove.dataset.remove);
+
+  renderCart();
+});
+// ==========================================
+// CHECKOUT
+// ==========================================
+
+function openCheckout() {
+  if (!cart.length) {
+    showToast("Tu carrito está vacío.");
+    return;
+  }
+
+  $("checkoutModal").classList.add("active");
+  $("overlay").classList.add("active");
+  renderCheckoutSummary();
+}
+
+function closeCheckout() {
+  $("checkoutModal").classList.remove("active");
+  $("overlay").classList.remove("active");
+}
+
+function renderCheckoutSummary() {
+  const subtotal = cart.reduce((sum, item) => {
+    const product = products.find(p => p.id === item.id);
+    return sum + (product ? Number(product.price || 0) : 0);
+  }, 0);
+
+  $("checkoutSubtotal").textContent = formatPrice(subtotal);
+  $("checkoutGrandTotal").textContent = formatPrice(subtotal);
+}
+
+function getCheckoutProducts() {
+  return cart
+    .map(item => products.find(product => product.id === item.id))
+    .filter(Boolean);
+}
+
+function sendWhatsApp(message) {
+  const url = `https://wa.me/${WHATSAPP_NUMBER}?text=${encodeURIComponent(message)}`;
+  window.open(url, "_blank");
+}
+
+$("checkout").addEventListener("click", openCheckout);
+$("closeCheckout").addEventListener("click", closeCheckout);
+
+document.querySelectorAll('input[name="checkoutPayment"]').forEach(input => {
+  input.addEventListener("change", event => {
+    const isTransfer = event.target.value === "transferencia";
+    $("transferInstructions").hidden = !isTransfer;
+  });
+});
+
+$("copyTransferAlias").addEventListener("click", async () => {
+  try {
+    await navigator.clipboard.writeText(TRANSFER_ALIAS);
+    showToast("Alias copiado.");
+  } catch {
+    showToast("No se pudo copiar el alias.");
+  }
+});
+
+$("checkoutForm").addEventListener("submit", async event => {
+  event.preventDefault();
+
+  if (!cart.length) {
+    showToast("Tu carrito está vacío.");
+    return;
+  }
+
+  const customer = {
+    name: $("buyerName").value.trim(),
+    email: $("buyerEmail").value.trim(),
+    phone: $("buyerPhone").value.trim(),
+    locality: $("buyerLocality").value.trim(),
+    province: $("buyerProvince").value.trim()
+  };
+
+  const paymentMethod = document.querySelector(
+    'input[name="checkoutPayment"]:checked'
+  )?.value;
+
+  const items = getCheckoutProducts();
+
+  if (!items.length) {
+    showToast("No se encontraron los productos del carrito.");
+    return;
+  }
+
+  const subtotal = items.reduce(
+    (sum, product) => sum + Number(product.price || 0),
+    0
+  );
+
+  const button = $("confirmCheckout");
+  button.disabled = true;
+
+  try {
+    if (paymentMethod === "transferencia") {
+      const productLines = items.map(product =>
+        `• ${product.name} - ${formatPrice(product.price)}`
+      ).join("\n");
+
+      const message = [
+        "¡Hola! Quiero realizar este pedido de CALADIUM.",
+        "",
+        `Nombre: ${customer.name}`,
+        `Email: ${customer.email}`,
+        `Teléfono: ${customer.phone}`,
+        `Localidad: ${customer.locality}`,
+        `Provincia: ${customer.province}`,
+        "",
+        "Productos:",
+        productLines,
+        "",
+        `Total de las joyas: ${formatPrice(subtotal)}`,
+        "",
+        `Medio de pago: Transferencia bancaria`,
+        `Alias: ${TRANSFER_ALIAS}`,
+        "Titular: Ailen Florencia Alves",
+        "",
+        "El envío se coordina aparte por WhatsApp. Enviaré el comprobante de transferencia por este medio."
+      ].join("\n");
+
+      sendWhatsApp(message);
+      closeCheckout();
+      return;
+    }
+
+    if (paymentMethod === "mercadopago") {
+      const response = await fetch(
+        `${CHECKOUT_WORKER_URL}/create-order`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json"
+          },
+          body: JSON.stringify({
+            customer,
+            items: items.map(product => ({
+              id: product.id,
+              quantity: 1
+            }))
+          })
+        }
+      );
+
+      const result = await response.json();
+
+      if (!response.ok || !result.checkoutUrl) {
+        throw new Error(
+          result.error || "No se pudo iniciar el pago con Mercado Pago."
+        );
+      }
+
+      window.location.href = result.checkoutUrl;
+      return;
+    }
+
+    showToast("Seleccioná un medio de pago.");
+  } catch (error) {
+    console.error("Error en checkout:", error);
+    showToast(error.message || "Ocurrió un error al procesar el pedido.");
+  } finally {
+    button.disabled = false;
+  }
+});
+
+
+// ==========================================
+// ADMINISTRACIÓN
+// ==========================================
+
+function showAdminLogin() {
+  $("adminLogin").hidden = false;
+  $("adminPanel").hidden = true;
+  $("adminLogin").classList.remove("hidden");
+  $("adminPanel").classList.add("hidden");
+  $("adminModal").classList.add("active", "show");
+}
+
+function showAdminPanel() {
+  $("adminLogin").hidden = true;
+  $("adminPanel").hidden = false;
+  $("adminLogin").classList.add("hidden");
+  $("adminPanel").classList.remove("hidden");
+  $("adminModal").classList.add("active", "show");
+  renderAdminProducts();
+  renderAdminFlowers();
+}
+
+function closeAdmin() {
+  $("adminModal").classList.remove("active", "show");
+}
+
+$("adminOpen").addEventListener("click", () => {
+  if (auth.currentUser?.uid === ADMIN_UID) {
+    showAdminPanel();
+  } else {
+    showAdminLogin();
+  }
+});
+
+$("closeAdmin").addEventListener("click", closeAdmin);
+
+$("loginButton").addEventListener("click", async () => {
+  const email = $("adminEmail").value.trim();
+  const password = $("adminPassword").value;
+
+  $("loginMessage").textContent = "";
+
+  try {
+    const credential = await signInWithEmailAndPassword(
+      auth,
+      email,
+      password
+    );
+
+    if (credential.user.uid !== ADMIN_UID) {
+      await signOut(auth);
+      throw new Error("No tenés permisos para ingresar.");
+    }
+
+    showAdminPanel();
+  } catch (error) {
+    $("loginMessage").textContent =
+      error.message || "No se pudo iniciar sesión.";
+  }
+});
+
+$("logout").addEventListener("click", async () => {
+  await signOut(auth);
+  closeAdmin();
+});
+
+onAuthStateChanged(auth, user => {
+  if (user?.uid === ADMIN_UID && $("adminModal").classList.contains("active")) {
+    showAdminPanel();
+  }
+});
+
+
+// ==========================================
+// FORMULARIO DE PRODUCTOS
+// ==========================================
+
+// Archivos nuevos seleccionados para el producto actual.
+// Se acumulan aunque se abra el selector varias veces.
+let selectedProductFiles = [];
+
+function updateProductImageMessage() {
+  const existing = products.find(
+    product => product.id === $("productId").value
+  );
+  const existingCount = getProductImages(existing).length;
+  const newCount = selectedProductFiles.length;
+
+  if (newCount && existingCount) {
+    $("productImageName").textContent =
+      `${newCount} foto(s) nueva(s) seleccionada(s). Se conservarán las ${existingCount} actuales.`;
+  } else if (newCount) {
+    $("productImageName").textContent =
+      `${newCount} foto(s) nueva(s) seleccionada(s).`;
+  } else if (existingCount) {
+    $("productImageName").textContent =
+      `El producto conserva ${existingCount} fotografía(s). Podés agregar más.`;
+  } else {
+    $("productImageName").textContent =
+      "Podés agregar fotografías de a una o varias veces.";
+  }
+}
+
+function clearProductForm() {
+  $("productForm").reset();
+  $("productId").value = "";
+  selectedProductFiles = [];
+  $("productImages").value = "";
+  updateProductImageMessage();
+}
+
+$("clearForm").addEventListener("click", clearProductForm);
+
+$("productImages").addEventListener("change", event => {
+  const newFiles = [...event.target.files];
+
+  // Evitamos duplicar un mismo archivo si se lo vuelve a seleccionar.
+  for (const file of newFiles) {
+    const alreadyAdded = selectedProductFiles.some(existing =>
+      existing.name === file.name &&
+      existing.size === file.size &&
+      existing.lastModified === file.lastModified
+    );
+
+    if (!alreadyAdded) selectedProductFiles.push(file);
+  }
+
+  // Vaciar el input permite volver a elegir archivos sin borrar los anteriores.
+  event.target.value = "";
+  updateProductImageMessage();
+});
+
+$("productForm").addEventListener("submit", async event => {
+  event.preventDefault();
+
+  if (auth.currentUser?.uid !== ADMIN_UID) {
+    showToast("No tenés permisos para realizar esta acción.");
+    return;
+  }
+
+  const button = $("productForm").querySelector('[type="submit"]');
+  button.disabled = true;
+
+  try {
+    const id = $("productId").value || String(Date.now());
+    const existing = products.find(product => product.id === id);
+
+    // Conservamos las fotografías que ya tenía el producto.
+    const existingImages = getProductImages(existing);
+
+    // Subimos todas las fotografías nuevas acumuladas, incluso si se
+    // seleccionaron en distintas aperturas del selector.
+    const uploadedImages = await Promise.all(
+      selectedProductFiles.map(file => uploadImage(file))
+    );
+
+    const allImages = [
+      ...new Set([...existingImages, ...uploadedImages])
+    ];
+
+    const category = $("productCategory").value;
+
+    const productData = {
+      name: $("productName").value.trim(),
+      category,
+      price: Number($("productPrice").value),
+      description: $("productDescription").value.trim(),
+      available: $("productAvailable").checked,
+      image: allImages[0] || images[category] || "",
+      images: allImages
+    };
+
+    await setDoc(
+      doc(db, "products", id),
+      productData,
+      { merge: true }
+    );
+
+    showToast("Producto guardado correctamente.");
+    clearProductForm();
+  } catch (error) {
+    console.error("Error guardando producto:", error);
+    showToast("No se pudo guardar el producto.");
+  } finally {
+    button.disabled = false;
+  }
+});
+
+function renderAdminProducts() {
+  $("adminProducts").innerHTML = products.map(product => `
+    <div class="admin-item">
+      <div>
+        <strong>${escapeHTML(product.name)}</strong>
+        <small>${formatPrice(product.price)}</small>
+      </div>
+      <div class="admin-item-actions">
+        <button type="button" data-edit-product="${escapeHTML(product.id)}">
+          Editar
+        </button>
+        <button type="button" data-delete-product="${escapeHTML(product.id)}">
+          Eliminar
+        </button>
+      </div>
+    </div>
+  `).join("");
+}
+
+$("adminProducts").addEventListener("click", async event => {
+  const editButton = event.target.closest("[data-edit-product]");
+  const deleteButton = event.target.closest("[data-delete-product]");
+
+  if (editButton) {
+    const product = products.find(
+      item => item.id === editButton.dataset.editProduct
+    );
+
+    if (!product) return;
+
+    $("productId").value = product.id;
+    $("productName").value = product.name || "";
+    $("productCategory").value = product.category || "";
+    $("productPrice").value = product.price || "";
+    $("productDescription").value = product.description || "";
+    $("productAvailable").checked = product.available !== false;
+
+    selectedProductFiles = [];
+    $("productImages").value = "";
+    updateProductImageMessage();
+
+    $("productForm").scrollIntoView({
+      behavior: "smooth",
+      block: "start"
+    });
+
+    return;
+  }
+
+  if (deleteButton) {
+    if (auth.currentUser?.uid !== ADMIN_UID) return;
+
+    const id = deleteButton.dataset.deleteProduct;
+
+    if (!confirm("¿Querés eliminar este producto?")) return;
+
+    try {
+      await deleteDoc(doc(db, "products", id));
+      showToast("Producto eliminado.");
+    } catch (error) {
+      console.error(error);
+      showToast("No se pudo eliminar el producto.");
+    }
+  }
+});
+
+
+// ==========================================
+// FORMULARIO DE FLORES
+// ==========================================
+
+function clearFlowerForm() {
+  $("flowerForm").reset();
+  $("flowerId").value = "";
+  $("flowerImageName").textContent = "Seleccionar fotografía";
+}
+
+$("clearFlowerForm").addEventListener("click", clearFlowerForm);
+
+$("flowerImage").addEventListener("change", event => {
+  const file = event.target.files[0];
+
+  $("flowerImageName").textContent = file
+    ? file.name
+    : "Seleccionar fotografía";
+});
+
+$("flowerForm").addEventListener("submit", async event => {
+  event.preventDefault();
+
+  if (auth.currentUser?.uid !== ADMIN_UID) {
+    showToast("No tenés permisos para realizar esta acción.");
+    return;
+  }
+
+  const button = $("flowerForm").querySelector('[type="submit"]');
+  button.disabled = true;
+
+  try {
+    const id = $("flowerId").value || String(Date.now());
+    const existing = flowers.find(flower => flower.id === id);
+
+    let image = existing?.image || "";
+
+    const file = $("flowerImage").files[0];
+
+    if (file) {
+      image = await uploadImage(file);
+    }
+
+    const flowerData = {
+      name: $("flowerName").value.trim(),
+      size: $("flowerSize").value.trim(),
+      description: $("flowerDescription").value.trim(),
+      available: $("flowerAvailable").checked,
+      image
+    };
+
+    await setDoc(
+      doc(db, "flowers", id),
+      flowerData,
+      { merge: true }
+    );
+
+    showToast("Flor guardada correctamente.");
+    clearFlowerForm();
+  } catch (error) {
+    console.error("Error guardando flor:", error);
+    showToast("No se pudo guardar la flor.");
+  } finally {
+    button.disabled = false;
+  }
+});
+
+function renderAdminFlowers() {
+  $("adminFlowers").innerHTML = flowers.map(flower => `
+    <div class="admin-item">
+      <div>
+        <strong>${escapeHTML(flower.name)}</strong>
+        <small>${escapeHTML(flower.size || "")}</small>
+      </div>
+      <div class="admin-item-actions">
+        <button type="button" data-edit-flower="${escapeHTML(flower.id)}">
+          Editar
+        </button>
+        <button type="button" data-delete-flower="${escapeHTML(flower.id)}">
+          Eliminar
+        </button>
+      </div>
+    </div>
+  `).join("");
+}
+
+$("adminFlowers").addEventListener("click", async event => {
+  const editButton = event.target.closest("[data-edit-flower]");
+  const deleteButton = event.target.closest("[data-delete-flower]");
+
+  if (editButton) {
+    const flower = flowers.find(
+      item => item.id === editButton.dataset.editFlower
+    );
+
+    if (!flower) return;
+
+    $("flowerId").value = flower.id;
+    $("flowerName").value = flower.name || "";
+    $("flowerSize").value = flower.size || "";
+    $("flowerDescription").value = flower.description || "";
+    $("flowerAvailable").checked = flower.available !== false;
+    $("flowerImage").value = "";
+
+    $("flowerImageName").textContent =
+      flower.image
+        ? "La fotografía actual se conserva si no seleccionás otra."
+        : "Seleccionar fotografía";
+
+    $("flowerForm").scrollIntoView({
+      behavior: "smooth",
+      block: "start"
+    });
+
+    return;
+  }
+
+  if (deleteButton) {
+    if (auth.currentUser?.uid !== ADMIN_UID) return;
+
+    const id = deleteButton.dataset.deleteFlower;
+
+    if (!confirm("¿Querés eliminar esta flor?")) return;
+
+    try {
+      await deleteDoc(doc(db, "flowers", id));
+      showToast("Flor eliminada.");
+    } catch (error) {
+      console.error(error);
+      showToast("No se pudo eliminar la flor.");
+    }
+  }
+});
+
+
+// ==========================================
+// MENÚ, BÚSQUEDA Y CONTACTO
+// Las clases coinciden con los selectores del CSS responsive.
+
+$("menuToggle").addEventListener("click", () => {
+  const navigation = $("navigation");
+  const isOpen = navigation.classList.toggle("open");
+  $("menuToggle").setAttribute("aria-expanded", String(isOpen));
+  $("menuToggle").setAttribute("aria-label", isOpen ? "Cerrar menú" : "Abrir menú");
+});
+
+document.querySelectorAll("#navigation > a").forEach(link => {
+  link.addEventListener("click", () => {
+    $("navigation").classList.remove("open");
+    $("menuToggle").setAttribute("aria-expanded", "false");
+    $("menuToggle").setAttribute("aria-label", "Abrir menú");
+  });
+});
+
+$("searchButton").addEventListener("click", () => {
+  const term = prompt("¿Qué joya o flor estás buscando?");
+  if (term === null || !term.trim()) return;
+  const query = term.trim().toLocaleLowerCase("es");
+  const product = products.find(item =>
+    `${item.name || ""} ${item.category || ""} ${item.description || ""}`.toLocaleLowerCase("es").includes(query)
+  );
+  if (product) {
+    filterProducts(product.category || "Todos");
+    openProductDetail(product.id);
+    return;
+  }
+  const flower = flowers.find(item =>
+    `${item.name || ""} ${item.description || ""}`.toLocaleLowerCase("es").includes(query)
+  );
+  if (flower) {
+    $("flores").scrollIntoView({ behavior: "smooth" });
+    return;
+  }
+  notify("No encontramos coincidencias. Probá con otro nombre.");
+});
+
+function closeContactDropdown() {
+  $("navContact").classList.remove("open");
+  $("contactDropdown").hidden = true;
+  $("contactToggle").setAttribute("aria-expanded", "false");
+}
+
+$("contactToggle").addEventListener("click", () => {
+  const dropdown = $("contactDropdown");
+  const willOpen = dropdown.hidden;
+  dropdown.hidden = !willOpen;
+  $("navContact").classList.toggle("open", willOpen);
+  $("contactToggle").setAttribute("aria-expanded", String(willOpen));
+});
+
+document.addEventListener("click", event => {
+  if (!$("navContact").contains(event.target)) closeContactDropdown();
+});
+
+document.querySelectorAll(".contact-dropdown-link").forEach(link => {
+  link.addEventListener("click", () => {
+    closeContactDropdown();
+    $("navigation").classList.remove("open");
+    $("menuToggle").setAttribute("aria-expanded", "false");
+  });
+});
+
+function openCart() {
+  $("cartDrawer").classList.add("active", "open");
+  $("overlay").classList.add("active", "show");
+}
+
+function closeCart() {
+  $("cartDrawer").classList.remove("active", "open");
+  $("overlay").classList.remove("active", "show");
+}
+
+$("closeCart").addEventListener("click", closeCart);
+$("openCart").addEventListener("click", openCart);
+
+$("overlay").addEventListener("click", () => {
+  closeCart();
+  $("checkoutModal").classList.remove("active", "show");
+  closeAdmin();
+});
+
+$("year").textContent = new Date().getFullYear();
+
+
+// ==========================================
+// INICIALIZACIÓN
+// ==========================================
+
+renderProducts();
+renderFlowers();
+renderCart();
+
+// Importa el catálogo local anterior si Firestore todavía está vacío y luego
+// mantiene productos y flores sincronizados en tiempo real.
+migrateLocalCatalogIfNeeded().finally(() => startCatalogListeners());
+
+if (window.location.search.includes("pago=success")) {
+  showToast("Estamos verificando tu pago. Te confirmaremos cuando se acredite.");
+}
